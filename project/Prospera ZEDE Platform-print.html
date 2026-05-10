@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1400" />
+  <title>Próspera — ZEDE Incorporation (Print)</title>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@300;400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+
+  <link rel="stylesheet" href="styles.css">
+
+  <style>
+    /* ===== Print layout ===== */
+    html, body { background: var(--bg); }
+    .print-root { display: flex; flex-direction: column; }
+
+    .print-page {
+      width: 1400px;
+      margin: 0 auto;
+      background: var(--bg);
+      page-break-after: always;
+      break-after: page;
+      position: relative;
+      overflow: hidden;
+      box-shadow: 0 4px 20px rgba(0,0,0,0.04);
+      margin-bottom: 24px;
+    }
+    .print-page:last-child { page-break-after: auto; break-after: auto; }
+
+    .print-page-tag {
+      position: absolute;
+      top: 12px; right: 16px;
+      font-family: 'Geist Mono', monospace;
+      font-size: 9px;
+      letter-spacing: 0.16em;
+      color: var(--ink-4);
+      z-index: 50;
+      background: var(--bg);
+      padding: 4px 8px;
+      border-radius: 3px;
+      border: 1px solid var(--line);
+    }
+
+    /* Inside each page, freeze the app shell to a fixed-width snapshot */
+    .print-app .app {
+      grid-template-columns: 232px 1fr;
+      min-height: auto !important;
+    }
+    .print-app .sidebar {
+      position: relative !important;
+      height: auto !important;
+      max-height: none !important;
+    }
+    .print-app .topbar {
+      position: relative !important;
+    }
+    .print-app .page {
+      padding: 28px 36px 60px;
+    }
+    .print-marketing .mkt-nav { position: relative; }
+
+    /* Hide demo nav, animations */
+    .demo-jump { display: none !important; }
+    [class*="marquee"] * { animation: none !important; }
+
+    /* Disable sticky positioning so receipts/sidebars print in flow */
+    .print-page * { position: static !important; }
+    /* re-allow some absolute things we still want */
+    .print-page .stamp,
+    .print-page .placeholder-img,
+    .print-page-tag { position: absolute !important; }
+    /* Keep the brand mark in passport card visible */
+
+    /* Print at landscape, full-bleed-ish */
+    @page { size: 1400px 1080px; margin: 0; }
+
+    @media print {
+      body { background: white; }
+      .print-page {
+        margin: 0 !important;
+        box-shadow: none !important;
+        page-break-after: always;
+        break-after: page;
+      }
+      .print-page-tag { display: none; }
+      * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+    }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
+  <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
+  <script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
+
+  <script src="data.js"></script>
+
+  <script type="text/babel" src="components.jsx"></script>
+
+  <script type="text/babel" src="screens/marketing.jsx"></script>
+  <script type="text/babel" src="screens/onboarding.jsx"></script>
+  <script type="text/babel" src="screens/founder-dash.jsx"></script>
+  <script type="text/babel" src="screens/entity-select.jsx"></script>
+  <script type="text/babel" src="screens/entity-register.jsx"></script>
+  <script type="text/babel" src="screens/compliance.jsx"></script>
+  <script type="text/babel" src="screens/dashboard.jsx"></script>
+
+  <script type="text/babel" src="print-app.jsx"></script>
+</body>
+</html>
