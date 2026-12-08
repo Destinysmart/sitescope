@@ -1,0 +1,252 @@
+import { useState, useEffect } from 'react';
+import { useParams, Link, useNavigate } from 'react-router-dom';
+import { ArrowLeft, Play, RefreshCw, Settings, ExternalLink, Trash2 } from 'lucide-react';
+import { supabase } from '../lib/supabase';
+import type { DbWebsite, DbAudit } from '../lib/supabase';
+import { useAuth } from '../contexts/AuthContext';
+import { StatusBadge } from '../components/StatusBadge';
+import { ScoreRing } from '../components/ScoreRing';
+import { formatDate, scoreColor } from '../lib/utils';
+import { generateUptimeData } from '../lib/mockData';
+import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
+
+export function WebsiteDetail() {
+  const { id } = useParams();
+  const { user } = useAuth();
+  const navigate = useNavigate();
+  const [tab, setTab] = useState<'overview' | 'audits' | 'reports' | 'settings'>('overview');
+  const [website, setWebsite] = useState<DbWebsite | null>(null);
+  const [audits, setAudits] = useState<DbAudit[]>([]);
+  const [isAuditing, setIsAuditing] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [deleting, setDeleting] = useState(false);
+
+  useEffect(() => {
+    if (!user || !id) return;
+    Promise.all([
+      supabase.from('websites').select('*').eq('id', id).eq('user_id', user.id).single(),
+      supabase.from('audits').select('*').eq('website_id', id).order('created_at', { ascending: false }),
+    ]).then(([w, a]) => {
+      setWebsite(w.data);
+      setAudits(a.data || []);
+      setLoading(false);
+    });
+  }, [id, user]);
+
+  const handleAudit = async () => {
+    if (!website || !user) return;
+    setIsAuditing(true);
+    await new Promise(r => setTimeout(r, 2500));
+
+    const base = 50 + Math.floor(Math.random() * 40);
+    const auditData = {
+      website_id: website.id,
+      user_id: user.id,
+      overall_score: base,
+      technical_seo: Math.min(100, base - 5 + Math.floor(Math.random() * 15)),
+      onpage_seo: Math.min(100, base - 3 + Math.floor(Math.random() * 15)),
+      performance: Math.min(100, base + Math.floor(Math.random() * 20)),
+      accessibility: Math.min(100, base + 5 + Math.floor(Math.random() * 15)),
+      security: Math.min(100, base + 10 + Math.floor(Math.random() * 10)),
+      issues: [
+        { severity: 'medium', title: 'Missing meta descriptions', description: 'Several pages lack meta descriptions.', affected_url: website.url, fix: 'Add a unique meta description to each page.' },
+        { severity: 'low', title: 'Images missing alt text', description: 'Some images have no alt attribute.', affected_url: website.url + '/gallery', fix: 'Add descriptive alt text to all images.' },
+        { severity: 'low', title: 'No sitemap detected', description: 'No XML sitemap was found at /sitemap.xml.', affected_url: website.url + '/sitemap.xml', fix: 'Generate and submit an XML sitemap to Google Search Console.' },
+      ],
+    };
+
+    const { data: newAudit } = await supabase.from('audits').insert(auditData).select().single();
+    if (newAudit) {
+      setAudits(prev => [newAudit, ...prev]);
+      await supabase.from('websites').update({
+        last_audit_score: base,
+        last_checked_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      }).eq('id', website.id);
+      await supabase.from('alerts').insert({
+        user_id: user.id,
+        website_id: website.id,
+        website_name: website.name,
+        type: 'audit_complete',
+        message: `Audit complete — score ${base}/100, 3 issues found`,
+      });
+      setWebsite(prev => prev ? { ...prev, last_audit_score: base } : prev);
+    }
+    setIsAuditing(false);
+    setTab('audits');
+  };
+
+  const handleDelete = async () => {
+    if (!website || !confirm(`Delete "${website.name}"? This cannot be undone.`)) return;
+    setDeleting(true);
+    await supabase.from('websites').delete().eq('id', website.id);
+    navigate('/dashboard/websites');
+  };
+
+  const uptimeData = generateUptimeData(14);
+  const tabs = ['overview', 'audits', 'reports', 'settings'] as const;
+
+  if (loading) {
+    return <div className="flex items-center justify-center py-20"><div className="animate-spin rounded-full h-7 w-7 border-b-2 border-green-500" /></div>;
+  }
+  if (!website) return <div className="text-center py-20 text-gray-500">Website not found.</div>;
+
+  return (
+    <div className="max-w-5xl mx-auto space-y-6">
+      <div>
+        <Link to="/dashboard/websites" className="flex items-center gap-1.5 text-sm text-gray-500 hover:text-gray-700 mb-4">
+          <ArrowLeft size={15} /> Back to websites
+        </Link>
+        <div className="flex items-start justify-between">
+          <div>
+            <div className="flex items-center gap-3">
+              <h1 className="text-2xl font-bold">{website.name}</h1>
+              <StatusBadge status={website.status} />
+            </div>
+            <div className="flex items-center gap-1.5 text-sm text-gray-500 mt-1">
+              <span>{website.url}</span>
+              <ExternalLink size={12} />
+            </div>
+          </div>
+          <button onClick={handleAudit} disabled={isAuditing}
+            className="flex items-center gap-2 bg-green-500 hover:bg-green-600 disabled:opacity-60 text-white font-medium px-4 py-2 rounded-lg transition-colors text-sm">
+            {isAuditing ? <><RefreshCw size={14} className="animate-spin" /> Running audit…</> : <><Play size={14} /> Run audit</>}
+          </button>
+        </div>
+      </div>
+
+      <div className="flex gap-1 bg-gray-100 p-1 rounded-lg w-fit">
+        {tabs.map(t => (
+          <button key={t} onClick={() => setTab(t)}
+            className={`px-4 py-1.5 rounded-md text-sm font-medium capitalize transition-colors ${tab === t ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}>
+            {t}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'overview' && (
+        <div className="space-y-5">
+          <div className="grid grid-cols-3 gap-4">
+            {[
+              { label: 'Uptime (30 days)', value: `${website.uptime}%` },
+              { label: 'Avg response time', value: website.response_ms > 0 ? `${website.response_ms}ms` : 'N/A' },
+              { label: 'Last checked', value: website.last_checked_at ? new Date(website.last_checked_at).toLocaleString() : 'Never' },
+            ].map(s => (
+              <div key={s.label} className="bg-white rounded-xl border border-gray-200 p-5">
+                <p className="text-xs text-gray-500 mb-1">{s.label}</p>
+                <p className="text-xl font-bold">{s.value}</p>
+              </div>
+            ))}
+          </div>
+          <div className="bg-white rounded-xl border border-gray-200 p-5">
+            <h3 className="font-semibold mb-4 text-sm">Response time — last 14 days</h3>
+            <ResponsiveContainer width="100%" height={160}>
+              <LineChart data={uptimeData}>
+                <XAxis dataKey="day" tick={{ fontSize: 10 }} axisLine={false} tickLine={false} interval={3} />
+                <YAxis tick={{ fontSize: 10 }} axisLine={false} tickLine={false} />
+                <Tooltip contentStyle={{ fontSize: 12, borderRadius: 8, border: '1px solid #E5E7EB' }} />
+                <Line type="monotone" dataKey="responseTime" stroke="#22C55E" strokeWidth={2} dot={false} />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+      )}
+
+      {tab === 'audits' && (
+        <div className="space-y-4">
+          {audits.length === 0 ? (
+            <div className="bg-white rounded-xl border border-gray-200 p-12 text-center">
+              <p className="text-gray-500 mb-4">No audits yet. Run your first audit to see results.</p>
+              <button onClick={handleAudit} className="bg-green-500 hover:bg-green-600 text-white font-medium px-5 py-2 rounded-lg transition-colors text-sm">
+                Run first audit
+              </button>
+            </div>
+          ) : audits.map(audit => (
+            <div key={audit.id} className="bg-white rounded-xl border border-gray-200 p-5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-6">
+                  <ScoreRing score={audit.overall_score} size="md" label="Overall" />
+                  <div className="grid grid-cols-5 gap-4">
+                    {[
+                      ['Technical SEO', audit.technical_seo],
+                      ['On-page SEO', audit.onpage_seo],
+                      ['Performance', audit.performance],
+                      ['Accessibility', audit.accessibility],
+                      ['Security', audit.security],
+                    ].map(([label, score]) => (
+                      <div key={label as string} className="text-center">
+                        <p className={`text-lg font-bold ${scoreColor(score as number)}`}>{score}</p>
+                        <p className="text-xs text-gray-500 mt-0.5">{label as string}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <div className="text-right">
+                  <p className="text-xs text-gray-500">{formatDate(audit.created_at)}</p>
+                  <p className="text-xs text-gray-400">{audit.issues.length} issues</p>
+                  <Link to={`/dashboard/audits/${audit.id}`}
+                    className="text-xs text-green-600 font-medium hover:underline mt-1 inline-block">
+                    Full report →
+                  </Link>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {tab === 'reports' && (
+        <div className="bg-white rounded-xl border border-gray-200">
+          <div className="p-5 border-b border-gray-100">
+            <h3 className="font-semibold">Generated reports</h3>
+          </div>
+          {audits.length === 0 ? (
+            <div className="p-10 text-center text-gray-500 text-sm">No reports yet. Run an audit first.</div>
+          ) : (
+            <div className="divide-y divide-gray-100">
+              {audits.map(a => (
+                <div key={a.id} className="flex items-center justify-between p-4">
+                  <div>
+                    <p className="text-sm font-medium">{website.name} — Audit Report</p>
+                    <p className="text-xs text-gray-500">{formatDate(a.created_at)} · Score: {a.overall_score}/100</p>
+                  </div>
+                  <Link to={`/dashboard/audits/${a.id}`}
+                    className="text-xs bg-gray-100 hover:bg-gray-200 text-gray-700 font-medium px-3 py-1.5 rounded-lg transition-colors">
+                    View report
+                  </Link>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === 'settings' && (
+        <div className="bg-white rounded-xl border border-gray-200 p-6 space-y-5 max-w-lg">
+          <h3 className="font-semibold flex items-center gap-2"><Settings size={16} /> Website settings</h3>
+          {[
+            { label: 'Website name', value: website.name },
+            { label: 'URL', value: website.url },
+            { label: 'Monitoring interval', value: `${website.monitoring_interval} minutes` },
+            { label: 'Alert email', value: website.alert_email || '' },
+          ].map(f => (
+            <div key={f.label}>
+              <label className="block text-sm font-medium text-gray-700 mb-1.5">{f.label}</label>
+              <input defaultValue={f.value}
+                className="w-full border border-gray-300 rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent" />
+            </div>
+          ))}
+          <div className="flex justify-between pt-2">
+            <button className="bg-green-500 hover:bg-green-600 text-white font-medium px-5 py-2 rounded-lg text-sm transition-colors">
+              Save changes
+            </button>
+            <button onClick={handleDelete} disabled={deleting}
+              className="flex items-center gap-1.5 text-red-500 hover:text-red-700 text-sm font-medium disabled:opacity-50">
+              <Trash2 size={14} />{deleting ? 'Deleting…' : 'Delete website'}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
