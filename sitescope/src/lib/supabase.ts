@@ -31,6 +31,13 @@ export interface AuditIssue {
   fix: string;
 }
 
+export interface PsiBreakdown {
+  performance: number | null;
+  accessibility: number | null;
+  seo: number | null;
+  best_practices: number | null;
+}
+
 export interface DbAudit {
   id: string;
   website_id: string;
@@ -42,6 +49,7 @@ export interface DbAudit {
   accessibility: number;
   security: number;
   issues: AuditIssue[];
+  breakdown?: { mobile: PsiBreakdown; desktop: PsiBreakdown } | null;
   created_at: string;
 }
 

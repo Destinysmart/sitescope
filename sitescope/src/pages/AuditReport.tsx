@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { ArrowLeft, Download, AlertTriangle, AlertCircle, Info } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import type { DbAudit, DbWebsite, AuditIssue } from '../lib/supabase';
+import type { DbAudit, DbWebsite, AuditIssue, PsiBreakdown } from '../lib/supabase';
 import { ScoreRing } from '../components/ScoreRing';
 import { formatDate, scoreColor, scoreBg } from '../lib/utils';
 
@@ -79,6 +79,46 @@ export function AuditReport() {
           </div>
         </div>
       </div>
+
+      {audit.breakdown && (
+        <div className="bg-white rounded-xl border border-gray-200 p-6">
+          <h2 className="font-semibold mb-5">Mobile vs Desktop (PageSpeed Insights)</h2>
+          <div className="grid grid-cols-2 gap-6">
+            {(['mobile', 'desktop'] as const).map(device => {
+              const bd = audit.breakdown![device] as PsiBreakdown;
+              return (
+                <div key={device}>
+                  <div className="flex items-center gap-2 mb-3">
+                    <span className="text-sm font-semibold capitalize">{device}</span>
+                  </div>
+                  <div className="space-y-2.5">
+                    {([
+                      ['Performance',     bd.performance],
+                      ['Accessibility',   bd.accessibility],
+                      ['SEO',             bd.seo],
+                      ['Best Practices',  bd.best_practices],
+                    ] as [string, number | null][]).map(([label, score]) => (
+                      <div key={label}>
+                        <div className="flex justify-between text-xs mb-1">
+                          <span className="text-gray-600">{label}</span>
+                          <span className={`font-bold ${score !== null ? scoreColor(score) : 'text-gray-400'}`}>
+                            {score !== null ? score : '—'}
+                          </span>
+                        </div>
+                        <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden">
+                          {score !== null && (
+                            <div className={`h-full rounded-full ${scoreBg(score)}`} style={{ width: `${score}%` }} />
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       <div className="bg-white rounded-xl border border-gray-200 p-6">
         <h2 className="font-semibold mb-5">Scores by category</h2>

@@ -61,6 +61,7 @@ export function WebsiteDetail() {
         overall_score: number; technical_seo: number; onpage_seo: number;
         performance: number; accessibility: number; security: number;
         issues: { severity: 'critical'|'medium'|'low'; title: string; description: string; affected_url: string; fix: string }[];
+        breakdown?: { mobile: Record<string, number|null>; desktop: Record<string, number|null> };
       };
 
       const auditData = {
@@ -73,6 +74,7 @@ export function WebsiteDetail() {
         accessibility: scores.accessibility,
         security: scores.security,
         issues: scores.issues,
+        breakdown: scores.breakdown ?? null,
       };
 
       const { data: newAudit } = await supabase.from('audits').insert(auditData).select().single();

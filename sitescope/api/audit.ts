@@ -23,34 +23,55 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const apiKey = process.env.GOOGLE_PSI_API_KEY || '';
 
   try {
-    // Run PSI + page fetch in parallel
-    const psiUrl = `${PSI_BASE}?url=${encodeURIComponent(url)}&strategy=mobile&category=performance&category=accessibility&category=best-practices&category=seo${apiKey ? `&key=${apiKey}` : ''}`;
-
     const baseUrl = new URL(url).origin;
-    const sitemapUrl = `${baseUrl}/sitemap.xml`;
+    const categories_url = `&category=performance&category=accessibility&category=best-practices&category=seo${apiKey ? `&key=${apiKey}` : ''}`;
+    const psiMobileUrl  = `${PSI_BASE}?url=${encodeURIComponent(url)}&strategy=mobile${categories_url}`;
+    const psiDesktopUrl = `${PSI_BASE}?url=${encodeURIComponent(url)}&strategy=desktop${categories_url}`;
 
-    const [psiRes, pageRes, sitemapRes] = await Promise.allSettled([
-      fetch(psiUrl, { signal: AbortSignal.timeout(28000) }),
+    // Run mobile PSI, desktop PSI, page fetch, sitemap check — all in parallel
+    const [mobileRes, desktopRes, pageRes, sitemapRes] = await Promise.allSettled([
+      fetch(psiMobileUrl,  { signal: AbortSignal.timeout(28000) }),
+      fetch(psiDesktopUrl, { signal: AbortSignal.timeout(28000) }),
       fetchWithRetry(url, 2),
-      fetch(sitemapUrl, { method: 'HEAD', signal: AbortSignal.timeout(8000) }),
+      fetch(`${baseUrl}/sitemap.xml`, { method: 'HEAD', signal: AbortSignal.timeout(8000) }),
     ]);
 
     // --- PSI data ---
-    let psiData: Record<string, unknown> | null = null;
-    if (psiRes.status === 'fulfilled' && psiRes.value.ok) {
-      psiData = await psiRes.value.json() as Record<string, unknown>;
-    }
+    type PsiCategories = Record<string, { score: number }>;
+    type PsiAudits = Record<string, { score: number; title: string; description: string }>;
 
-    const categories = (psiData?.lighthouseResult as Record<string, unknown>)?.categories as Record<string, { score: number }> || {};
-    const lhAudits = (psiData?.lighthouseResult as Record<string, unknown>)?.audits as Record<string, { score: number; title: string; description: string }> || {};
+    const parsePsi = async (r: PromiseSettledResult<Response>) => {
+      if (r.status !== 'fulfilled' || !r.value.ok) return null;
+      return r.value.json() as Promise<Record<string, unknown>>;
+    };
 
-    const psiAvailable = !!psiData;
-    const performance   = psiAvailable ? Math.round((categories.performance?.score   ?? 0) * 100) : null;
-    const accessibility = psiAvailable ? Math.round((categories.accessibility?.score  ?? 0) * 100) : null;
-    const seoLh         = psiAvailable ? Math.round((categories.seo?.score           ?? 0) * 100) : null;
-    const bestPractices = psiAvailable ? Math.round((categories['best-practices']?.score ?? 0) * 100) : null;
+    const [mobileData, desktopData] = await Promise.all([parsePsi(mobileRes), parsePsi(desktopRes)]);
 
-    // --- Page fetch data (security headers + on-page SEO) ---
+    const mCats   = ((mobileData?.lighthouseResult  as Record<string, unknown>)?.categories  as PsiCategories) || {};
+    const dCats   = ((desktopData?.lighthouseResult as Record<string, unknown>)?.categories  as PsiCategories) || {};
+    const lhAudits = ((mobileData?.lighthouseResult  as Record<string, unknown>)?.audits     as PsiAudits)     || {};
+
+    const psiAvailable = !!(mobileData || desktopData);
+
+    const avg = (m: number | null, d: number | null) =>
+      m !== null && d !== null ? Math.round((m + d) / 2) : (m ?? d);
+
+    const mPerf  = mobileData  ? Math.round((mCats.performance?.score        ?? 0) * 100) : null;
+    const dPerf  = desktopData ? Math.round((dCats.performance?.score        ?? 0) * 100) : null;
+    const mA11y  = mobileData  ? Math.round((mCats.accessibility?.score      ?? 0) * 100) : null;
+    const dA11y  = desktopData ? Math.round((dCats.accessibility?.score      ?? 0) * 100) : null;
+    const mSeo   = mobileData  ? Math.round((mCats.seo?.score                ?? 0) * 100) : null;
+    const dSeo   = desktopData ? Math.round((dCats.seo?.score                ?? 0) * 100) : null;
+    const mBP    = mobileData  ? Math.round((mCats['best-practices']?.score  ?? 0) * 100) : null;
+    const dBP    = desktopData ? Math.round((dCats['best-practices']?.score  ?? 0) * 100) : null;
+
+    // Averaged scores (mobile is weighted slightly more for overall since most traffic is mobile)
+    const performance   = mPerf !== null && dPerf !== null ? Math.round(mPerf * 0.6 + dPerf * 0.4) : (mPerf ?? dPerf);
+    const accessibility = avg(mA11y, dA11y);
+    const seoLh         = avg(mSeo, dSeo);
+    const bestPractices = avg(mBP, dBP);
+
+    // --- Page fetch data ---
     let pageHtml = '';
     let responseHeaders: Record<string, string> = {};
     let pageFetched = false;
@@ -62,35 +83,32 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     const hasSitemap = sitemapRes.status === 'fulfilled' &&
-      sitemapRes.value.ok &&
-      sitemapRes.value.status < 400;
+      sitemapRes.value.ok && sitemapRes.value.status < 400;
 
     // --- Score each dimension ---
-    // Security: only score if we could actually fetch headers; otherwise use PSI best-practices as proxy
     const securityResult = pageFetched
       ? checkSecurityHeaders(responseHeaders, url)
-      : { score: bestPractices ?? 50, issues: [] as AuditIssue[], note: 'estimated from PageSpeed best-practices (page fetch unavailable)' };
+      : { score: bestPractices ?? 50, issues: [] as AuditIssue[] };
 
-    // On-page SEO: only score if we got HTML; otherwise use PSI SEO score as proxy
     const onPageResult = pageFetched
       ? analyzeOnPageSeo(pageHtml, url, hasSitemap)
-      : { score: seoLh ?? 50, issues: [] as AuditIssue[], note: 'estimated from PageSpeed SEO (page fetch unavailable)' };
+      : { score: seoLh ?? 50, issues: [] as AuditIssue[] };
 
     const security    = securityResult.score;
     const onpage_seo  = onPageResult.score;
     const technical_seo = seoLh !== null && bestPractices !== null
       ? Math.round(seoLh * 0.6 + bestPractices * 0.4)
-      : onpage_seo; // fallback if PSI unavailable
+      : onpage_seo;
 
-    const perf     = performance   ?? 50;
-    const a11y     = accessibility ?? 50;
+    const perf = performance ?? 50;
+    const a11y = accessibility ?? 50;
 
     const overall_score = Math.round(
-      perf        * 0.30 +
-      a11y        * 0.15 +
+      perf          * 0.30 +
+      a11y          * 0.15 +
       technical_seo * 0.20 +
-      onpage_seo  * 0.15 +
-      security    * 0.20
+      onpage_seo    * 0.15 +
+      security      * 0.20
     );
 
     const issues: AuditIssue[] = [
@@ -108,6 +126,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       accessibility: a11y,
       security,
       issues,
+      breakdown: {
+        mobile:  { performance: mPerf, accessibility: mA11y, seo: mSeo, best_practices: mBP },
+        desktop: { performance: dPerf, accessibility: dA11y, seo: dSeo, best_practices: dBP },
+      },
       meta: { psi: psiAvailable, page_fetched: pageFetched },
     });
 
