@@ -23,77 +23,113 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const apiKey = process.env.GOOGLE_PSI_API_KEY || '';
 
   try {
+    // Run PSI + page fetch in parallel
     const psiUrl = `${PSI_BASE}?url=${encodeURIComponent(url)}&strategy=mobile&category=performance&category=accessibility&category=best-practices&category=seo${apiKey ? `&key=${apiKey}` : ''}`;
 
     const [psiRes, pageRes] = await Promise.allSettled([
-      fetch(psiUrl, { signal: AbortSignal.timeout(25000) }),
-      fetch(url, {
-        method: 'GET',
-        headers: { 'User-Agent': 'Mozilla/5.0 SiteScope/1.0 Audit Bot' },
-        signal: AbortSignal.timeout(10000),
-      }),
+      fetch(psiUrl, { signal: AbortSignal.timeout(28000) }),
+      fetchWithRetry(url, 2),
     ]);
 
+    // --- PSI data ---
     let psiData: Record<string, unknown> | null = null;
-    let pageHtml = '';
-    let responseHeaders: Record<string, string> = {};
-
     if (psiRes.status === 'fulfilled' && psiRes.value.ok) {
       psiData = await psiRes.value.json() as Record<string, unknown>;
     }
 
-    if (pageRes.status === 'fulfilled' && pageRes.value.ok) {
-      pageHtml = await pageRes.value.text();
-      pageRes.value.headers.forEach((value, key) => {
-        responseHeaders[key.toLowerCase()] = value;
-      });
+    const categories = (psiData?.lighthouseResult as Record<string, unknown>)?.categories as Record<string, { score: number }> || {};
+    const lhAudits = (psiData?.lighthouseResult as Record<string, unknown>)?.audits as Record<string, { score: number; title: string; description: string }> || {};
+
+    const psiAvailable = !!psiData;
+    const performance   = psiAvailable ? Math.round((categories.performance?.score   ?? 0) * 100) : null;
+    const accessibility = psiAvailable ? Math.round((categories.accessibility?.score  ?? 0) * 100) : null;
+    const seoLh         = psiAvailable ? Math.round((categories.seo?.score           ?? 0) * 100) : null;
+    const bestPractices = psiAvailable ? Math.round((categories['best-practices']?.score ?? 0) * 100) : null;
+
+    // --- Page fetch data (security headers + on-page SEO) ---
+    let pageHtml = '';
+    let responseHeaders: Record<string, string> = {};
+    let pageFetched = false;
+
+    if (pageRes.status === 'fulfilled' && pageRes.value !== null) {
+      pageHtml = pageRes.value.html;
+      responseHeaders = pageRes.value.headers;
+      pageFetched = true;
     }
 
-    const categories = (psiData?.lighthouseResult as Record<string, unknown>)?.categories as Record<string, { score: number }> || {};
-    const audits = (psiData?.lighthouseResult as Record<string, unknown>)?.audits as Record<string, { score: number; title: string; description: string }> || {};
+    // --- Score each dimension ---
+    // Security: only score if we could actually fetch headers; otherwise use PSI best-practices as proxy
+    const securityResult = pageFetched
+      ? checkSecurityHeaders(responseHeaders, url)
+      : { score: bestPractices ?? 50, issues: [] as AuditIssue[], note: 'estimated from PageSpeed best-practices (page fetch unavailable)' };
 
-    const performance = Math.round((categories.performance?.score ?? 0.5) * 100);
-    const accessibility = Math.round((categories.accessibility?.score ?? 0.5) * 100);
-    const seoLh = Math.round((categories.seo?.score ?? 0.5) * 100);
-    const bestPractices = Math.round((categories['best-practices']?.score ?? 0.5) * 100);
+    // On-page SEO: only score if we got HTML; otherwise use PSI SEO score as proxy
+    const onPageResult = pageFetched
+      ? analyzeOnPageSeo(pageHtml, url)
+      : { score: seoLh ?? 50, issues: [] as AuditIssue[], note: 'estimated from PageSpeed SEO (page fetch unavailable)' };
 
-    const securityResult = checkSecurityHeaders(responseHeaders, url);
-    const onPageResult = analyzeOnPageSeo(pageHtml, url);
+    const security    = securityResult.score;
+    const onpage_seo  = onPageResult.score;
+    const technical_seo = seoLh !== null && bestPractices !== null
+      ? Math.round(seoLh * 0.6 + bestPractices * 0.4)
+      : onpage_seo; // fallback if PSI unavailable
 
-    const security = securityResult.score;
-    const onpage_seo = onPageResult.score;
-    const technical_seo = Math.round(seoLh * 0.6 + bestPractices * 0.4);
+    const perf     = performance   ?? 50;
+    const a11y     = accessibility ?? 50;
+
     const overall_score = Math.round(
-      performance * 0.30 +
-      accessibility * 0.15 +
+      perf        * 0.30 +
+      a11y        * 0.15 +
       technical_seo * 0.20 +
-      onpage_seo * 0.15 +
-      security * 0.20
+      onpage_seo  * 0.15 +
+      security    * 0.20
     );
 
     const issues: AuditIssue[] = [
-      ...extractPsiIssues(audits, url),
+      ...extractPsiIssues(lhAudits, url),
       ...securityResult.issues,
       ...onPageResult.issues,
-    ].sort((a, b) => {
-      const order = { critical: 0, medium: 1, low: 2 };
-      return order[a.severity] - order[b.severity];
-    }).slice(0, 20);
+    ].sort((a, b) => ({ critical: 0, medium: 1, low: 2 }[a.severity] - { critical: 0, medium: 1, low: 2 }[b.severity]))
+      .slice(0, 20);
 
     return res.status(200).json({
       overall_score,
       technical_seo,
       onpage_seo,
-      performance,
-      accessibility,
+      performance: perf,
+      accessibility: a11y,
       security,
       issues,
-      source: psiData ? 'pagespeed' : 'fallback',
+      meta: { psi: psiAvailable, page_fetched: pageFetched },
     });
+
   } catch (err) {
     console.error('Audit error:', err);
     return res.status(500).json({ error: 'Audit failed', details: String(err) });
   }
+}
+
+// Fetch with retry — returns null on all failures (never throws)
+async function fetchWithRetry(url: string, attempts: number): Promise<{ html: string; headers: Record<string, string> } | null> {
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: { 'User-Agent': 'Mozilla/5.0 SiteScope/1.0 Audit Bot' },
+        signal: AbortSignal.timeout(12000),
+        redirect: 'follow',
+      });
+      if (!res.ok) return null;
+      const html = await res.text();
+      const headers: Record<string, string> = {};
+      res.headers.forEach((v, k) => { headers[k.toLowerCase()] = v; });
+      return { html, headers };
+    } catch {
+      if (i === attempts - 1) return null;
+      await new Promise(r => setTimeout(r, 800)); // small backoff before retry
+    }
+  }
+  return null;
 }
 
 function checkSecurityHeaders(headers: Record<string, string>, url: string): { score: number; issues: AuditIssue[] } {
@@ -103,7 +139,7 @@ function checkSecurityHeaders(headers: Record<string, string>, url: string): { s
 
   if (!isHttps) {
     score -= 30;
-    issues.push({ severity: 'critical', title: 'Site Not Using HTTPS', description: 'The site is served over HTTP, not HTTPS. All data is sent in plain text.', affected_url: url, fix: 'Install an SSL certificate and redirect all HTTP traffic to HTTPS.' });
+    issues.push({ severity: 'critical', title: 'Site Not Using HTTPS', description: 'The site is served over HTTP. All data is transmitted in plain text.', affected_url: url, fix: 'Install an SSL certificate and redirect all HTTP traffic to HTTPS.' });
   }
   if (isHttps && !headers['strict-transport-security']) {
     score -= 20;
@@ -111,15 +147,15 @@ function checkSecurityHeaders(headers: Record<string, string>, url: string): { s
   }
   if (!headers['x-content-type-options']) {
     score -= 10;
-    issues.push({ severity: 'medium', title: 'Missing X-Content-Type-Options', description: 'Browsers can MIME-sniff responses, which may enable XSS attacks.', affected_url: url, fix: 'Add header: X-Content-Type-Options: nosniff' });
+    issues.push({ severity: 'medium', title: 'Missing X-Content-Type-Options', description: 'Browsers may MIME-sniff responses, increasing XSS risk.', affected_url: url, fix: 'Add header: X-Content-Type-Options: nosniff' });
   }
   if (!headers['x-frame-options'] && !(headers['content-security-policy'] || '').includes('frame-ancestors')) {
     score -= 15;
-    issues.push({ severity: 'medium', title: 'Clickjacking Vulnerability', description: 'No X-Frame-Options or CSP frame-ancestors directive. The site can be embedded in iframes.', affected_url: url, fix: 'Add header: X-Frame-Options: SAMEORIGIN' });
+    issues.push({ severity: 'medium', title: 'Clickjacking Vulnerability', description: 'No X-Frame-Options or CSP frame-ancestors. The page can be embedded in malicious iframes.', affected_url: url, fix: 'Add header: X-Frame-Options: SAMEORIGIN' });
   }
   if (!headers['content-security-policy']) {
     score -= 15;
-    issues.push({ severity: 'medium', title: 'No Content Security Policy', description: 'Missing CSP header increases risk of XSS and data injection attacks.', affected_url: url, fix: 'Add a Content-Security-Policy header. Start with: default-src \'self\'' });
+    issues.push({ severity: 'medium', title: 'No Content Security Policy', description: 'Missing CSP header increases risk of XSS and data injection.', affected_url: url, fix: "Add a Content-Security-Policy header. Start with: default-src 'self'" });
   }
   if (!headers['referrer-policy']) {
     score -= 10;
@@ -136,22 +172,23 @@ function checkSecurityHeaders(headers: Record<string, string>, url: string): { s
 function analyzeOnPageSeo(html: string, url: string): { score: number; issues: AuditIssue[] } {
   const issues: AuditIssue[] = [];
   let score = 100;
-  if (!html) return { score: 50, issues: [{ severity: 'medium', title: 'Page Could Not Be Fetched', description: 'SiteScope could not download the page HTML for analysis.', affected_url: url, fix: 'Ensure the page is publicly accessible and not blocking crawlers.' }] };
+  if (!html) return { score: 50, issues: [] };
 
   const titleMatch = html.match(/<title[^>]*>([^<]*)<\/title>/i);
   const title = titleMatch?.[1]?.trim() || '';
-  const descMatch = html.match(/meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i) || html.match(/meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']/i);
+  const descMatch = html.match(/meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i)
+                 || html.match(/meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']/i);
   const desc = descMatch?.[1]?.trim() || '';
 
   if (!title) {
     score -= 25;
-    issues.push({ severity: 'critical', title: 'Missing Page Title', description: 'The page has no <title> tag. This is critical for SEO and CTR.', affected_url: url, fix: 'Add a unique, descriptive <title> tag (50–60 characters).' });
+    issues.push({ severity: 'critical', title: 'Missing Page Title', description: 'The page has no <title> tag. Critical for SEO and click-through rate.', affected_url: url, fix: 'Add a unique, descriptive <title> tag (50–60 characters).' });
   } else if (title.length > 70) {
     score -= 10;
-    issues.push({ severity: 'medium', title: 'Title Tag Too Long', description: `Title is ${title.length} chars. Google truncates titles over ~60 chars.`, affected_url: url, fix: 'Shorten the title to 50–60 characters.' });
+    issues.push({ severity: 'medium', title: 'Title Tag Too Long', description: `Title is ${title.length} chars. Google truncates at ~60.`, affected_url: url, fix: 'Shorten the title to 50–60 characters.' });
   } else if (title.length < 20) {
     score -= 8;
-    issues.push({ severity: 'low', title: 'Title Tag Too Short', description: `Title is only ${title.length} chars. Use more descriptive language.`, affected_url: url, fix: 'Expand the title to 50–60 characters with target keywords.' });
+    issues.push({ severity: 'low', title: 'Title Tag Too Short', description: `Title is only ${title.length} chars. Add more descriptive language.`, affected_url: url, fix: 'Expand the title to 50–60 characters with target keywords.' });
   }
 
   if (!desc) {
@@ -165,22 +202,22 @@ function analyzeOnPageSeo(html: string, url: string): { score: number; issues: A
   if (!/<h1[^>]*>[^<]+<\/h1>/i.test(html)) {
     score -= 15;
     issues.push({ severity: 'medium', title: 'Missing H1 Heading', description: 'No H1 tag found. H1 is the most important on-page SEO signal.', affected_url: url, fix: 'Add exactly one H1 tag containing your primary keyword.' });
-  }
-
-  const h1Matches = html.match(/<h1[^>]*>/gi);
-  if (h1Matches && h1Matches.length > 1) {
-    score -= 8;
-    issues.push({ severity: 'low', title: 'Multiple H1 Tags', description: `Found ${h1Matches.length} H1 tags. Each page should have exactly one.`, affected_url: url, fix: 'Keep only one H1 per page. Use H2–H6 for subheadings.' });
+  } else {
+    const h1Count = (html.match(/<h1[^>]*>/gi) || []).length;
+    if (h1Count > 1) {
+      score -= 8;
+      issues.push({ severity: 'low', title: 'Multiple H1 Tags', description: `Found ${h1Count} H1 tags. Each page should have exactly one.`, affected_url: url, fix: 'Keep only one H1 per page. Use H2–H6 for subheadings.' });
+    }
   }
 
   if (!/rel=["']canonical["']/i.test(html)) {
     score -= 10;
-    issues.push({ severity: 'low', title: 'Missing Canonical Tag', description: 'No canonical URL set. Duplicate content issues may hurt rankings.', affected_url: url, fix: 'Add <link rel="canonical" href="' + url + '"> to the <head>.' });
+    issues.push({ severity: 'low', title: 'Missing Canonical Tag', description: 'No canonical URL set. Duplicate content issues may hurt rankings.', affected_url: url, fix: `Add <link rel="canonical" href="${url}"> to the <head>.` });
   }
 
   if (!/name=["']viewport["']/i.test(html)) {
     score -= 15;
-    issues.push({ severity: 'critical', title: 'Missing Viewport Meta Tag', description: 'No viewport tag found. The page will not render correctly on mobile.', affected_url: url, fix: 'Add: <meta name="viewport" content="width=device-width, initial-scale=1">' });
+    issues.push({ severity: 'critical', title: 'Missing Viewport Meta Tag', description: 'No viewport tag. The page will not render correctly on mobile.', affected_url: url, fix: 'Add: <meta name="viewport" content="width=device-width, initial-scale=1">' });
   }
 
   if (!/property=["']og:title["']/i.test(html)) {
@@ -189,15 +226,15 @@ function analyzeOnPageSeo(html: string, url: string): { score: number; issues: A
   }
 
   const imgTags = html.match(/<img[^>]+>/gi) || [];
-  const imgsWithoutAlt = imgTags.filter(tag => !/alt=["'][^"']*["']/i.test(tag) || /alt=["']\s*["']/i.test(tag));
-  if (imgsWithoutAlt.length > 0) {
-    score -= Math.min(15, imgsWithoutAlt.length * 3);
-    issues.push({ severity: 'medium', title: `${imgsWithoutAlt.length} Image(s) Missing Alt Text`, description: `${imgsWithoutAlt.length} image(s) have empty or missing alt attributes, hurting accessibility and image SEO.`, affected_url: url, fix: 'Add descriptive alt text to all images.' });
+  const withoutAlt = imgTags.filter(tag => !/alt=["'][^"']+["']/i.test(tag));
+  if (withoutAlt.length > 0) {
+    score -= Math.min(15, withoutAlt.length * 3);
+    issues.push({ severity: 'medium', title: `${withoutAlt.length} Image(s) Missing Alt Text`, description: `${withoutAlt.length} image(s) have empty or missing alt attributes, hurting accessibility and image SEO.`, affected_url: url, fix: 'Add descriptive alt text to all images.' });
   }
 
-  if (!/\/sitemap\.xml/i.test(html) && !/sitemap/i.test(html)) {
+  if (!/sitemap/i.test(html)) {
     score -= 5;
-    issues.push({ severity: 'low', title: 'No Sitemap Reference Found', description: 'No sitemap link found on the page. Sitemaps help search engines crawl your site.', affected_url: url + '/sitemap.xml', fix: 'Create an XML sitemap and submit it to Google Search Console.' });
+    issues.push({ severity: 'low', title: 'No Sitemap Reference Found', description: 'No sitemap link detected on the page.', affected_url: `${url}/sitemap.xml`, fix: 'Create an XML sitemap and submit it to Google Search Console.' });
   }
 
   return { score: Math.max(0, score), issues };
@@ -206,19 +243,19 @@ function analyzeOnPageSeo(html: string, url: string): { score: number; issues: A
 function extractPsiIssues(audits: Record<string, { score: number; title: string; description: string }>, url: string): AuditIssue[] {
   const known: Record<string, { severity: 'critical' | 'medium' | 'low'; fix: string }> = {
     'render-blocking-resources': { severity: 'medium', fix: 'Add defer or async to non-critical scripts. Inline critical CSS.' },
-    'unused-javascript': { severity: 'medium', fix: 'Remove or defer unused JavaScript bundles.' },
-    'unused-css-rules': { severity: 'low', fix: 'Use PurgeCSS or similar tools to remove unused styles.' },
-    'uses-optimized-images': { severity: 'medium', fix: 'Convert images to WebP and compress them.' },
-    'uses-text-compression': { severity: 'medium', fix: 'Enable gzip or Brotli on your server.' },
-    'uses-long-cache-ttl': { severity: 'low', fix: 'Set Cache-Control headers with max-age ≥ 31536000 for static assets.' },
-    'dom-size': { severity: 'low', fix: 'Reduce DOM to under 1,500 elements by removing unnecessary nodes.' },
-    'uses-http2': { severity: 'medium', fix: 'Upgrade your server or CDN to support HTTP/2.' },
-    'largest-contentful-paint': { severity: 'critical', fix: 'Optimize your largest image or text block. Use a CDN and preload key resources.' },
-    'cumulative-layout-shift': { severity: 'medium', fix: 'Set explicit width and height on images and embeds to prevent layout shift.' },
-    'total-blocking-time': { severity: 'medium', fix: 'Break up long JavaScript tasks into smaller chunks.' },
-    'server-response-time': { severity: 'critical', fix: 'Reduce server response time (TTFB) to under 600ms. Use caching or a faster host.' },
-    'uses-rel-preconnect': { severity: 'low', fix: 'Add <link rel="preconnect"> for critical third-party origins.' },
-    'efficient-animated-content': { severity: 'low', fix: 'Replace GIF animations with video (MP4/WebM) for smaller file sizes.' },
+    'unused-javascript':         { severity: 'medium', fix: 'Remove or defer unused JavaScript bundles.' },
+    'unused-css-rules':          { severity: 'low',    fix: 'Use PurgeCSS or similar tools to remove unused styles.' },
+    'uses-optimized-images':     { severity: 'medium', fix: 'Convert images to WebP and compress them.' },
+    'uses-text-compression':     { severity: 'medium', fix: 'Enable gzip or Brotli compression on your server.' },
+    'uses-long-cache-ttl':       { severity: 'low',    fix: 'Set Cache-Control headers with max-age ≥ 31536000 for static assets.' },
+    'dom-size':                  { severity: 'low',    fix: 'Reduce DOM to under 1,500 elements.' },
+    'uses-http2':                { severity: 'medium', fix: 'Upgrade your server or CDN to support HTTP/2.' },
+    'largest-contentful-paint':  { severity: 'critical', fix: 'Optimize your largest image or text block. Use a CDN and preload key resources.' },
+    'cumulative-layout-shift':   { severity: 'medium', fix: 'Set explicit width and height on images and embeds to prevent layout shift.' },
+    'total-blocking-time':       { severity: 'medium', fix: 'Break up long JavaScript tasks into smaller chunks.' },
+    'server-response-time':      { severity: 'critical', fix: 'Reduce server response time (TTFB) to under 600ms. Use caching or a faster host.' },
+    'uses-rel-preconnect':       { severity: 'low',    fix: 'Add <link rel="preconnect"> for critical third-party origins.' },
+    'efficient-animated-content':{ severity: 'low',    fix: 'Replace GIF animations with video (MP4/WebM) for smaller file sizes.' },
   };
 
   return Object.entries(known)
