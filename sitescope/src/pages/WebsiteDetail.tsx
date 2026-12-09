@@ -7,8 +7,13 @@ import { useAuth } from '../contexts/AuthContext';
 import { StatusBadge } from '../components/StatusBadge';
 import { ScoreRing } from '../components/ScoreRing';
 import { formatDate, scoreColor } from '../lib/utils';
-import { generateUptimeData } from '../lib/mockData';
-import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
+import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceLine } from 'recharts';
+
+interface WebsiteCheck {
+  response_ms: number;
+  is_up: boolean;
+  checked_at: string;
+}
 
 export function WebsiteDetail() {
   const { id } = useParams();
@@ -17,7 +22,9 @@ export function WebsiteDetail() {
   const [tab, setTab] = useState<'overview' | 'audits' | 'reports' | 'settings'>('overview');
   const [website, setWebsite] = useState<DbWebsite | null>(null);
   const [audits, setAudits] = useState<DbAudit[]>([]);
+  const [checks, setChecks] = useState<WebsiteCheck[]>([]);
   const [isAuditing, setIsAuditing] = useState(false);
+  const [isChecking, setIsChecking] = useState(false);
   const [loading, setLoading] = useState(true);
   const [deleting, setDeleting] = useState(false);
 
@@ -26,9 +33,14 @@ export function WebsiteDetail() {
     Promise.all([
       supabase.from('websites').select('*').eq('id', id).eq('user_id', user.id).single(),
       supabase.from('audits').select('*').eq('website_id', id).order('created_at', { ascending: false }),
-    ]).then(([w, a]) => {
+      supabase.from('website_checks').select('response_ms, is_up, checked_at')
+        .eq('website_id', id)
+        .order('checked_at', { ascending: false })
+        .limit(288), // last 24h at 5-min intervals
+    ]).then(([w, a, c]) => {
       setWebsite(w.data);
       setAudits(a.data || []);
+      setChecks((c.data || []).reverse());
       setLoading(false);
     });
   }, [id, user]);
@@ -89,6 +101,26 @@ export function WebsiteDetail() {
     }
   };
 
+  const handleCheckNow = async () => {
+    if (!website) return;
+    setIsChecking(true);
+    try {
+      await fetch('/api/monitor', { method: 'POST' });
+      // Reload website + checks after check
+      const [w, c] = await Promise.all([
+        supabase.from('websites').select('*').eq('id', website.id).single(),
+        supabase.from('website_checks').select('response_ms, is_up, checked_at')
+          .eq('website_id', website.id)
+          .order('checked_at', { ascending: false })
+          .limit(288),
+      ]);
+      if (w.data) setWebsite(w.data);
+      setChecks((c.data || []).reverse());
+    } finally {
+      setIsChecking(false);
+    }
+  };
+
   const handleDelete = async () => {
     if (!website || !confirm(`Delete "${website.name}"? This cannot be undone.`)) return;
     setDeleting(true);
@@ -96,7 +128,16 @@ export function WebsiteDetail() {
     navigate('/dashboard/websites');
   };
 
-  const uptimeData = generateUptimeData(14);
+  const chartData = checks.map(c => ({
+    time: new Date(c.checked_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    responseTime: c.is_up ? c.response_ms : null,
+    down: c.is_up ? null : 1,
+  }));
+
+  const avgResponse = checks.length
+    ? Math.round(checks.filter(c => c.is_up).reduce((s, c) => s + c.response_ms, 0) / (checks.filter(c => c.is_up).length || 1))
+    : 0;
+
   const tabs = ['overview', 'audits', 'reports', 'settings'] as const;
 
   if (loading) {
@@ -125,6 +166,11 @@ export function WebsiteDetail() {
             className="flex items-center gap-2 bg-green-500 hover:bg-green-600 disabled:opacity-60 text-white font-medium px-4 py-2 rounded-lg transition-colors text-sm">
             {isAuditing ? <><RefreshCw size={14} className="animate-spin" /> Running audit…</> : <><Play size={14} /> Run audit</>}
           </button>
+          <button onClick={handleCheckNow} disabled={isChecking}
+            className="flex items-center gap-2 bg-white border border-gray-200 hover:bg-gray-50 disabled:opacity-60 text-gray-700 font-medium px-4 py-2 rounded-lg transition-colors text-sm">
+            <RefreshCw size={14} className={isChecking ? 'animate-spin' : ''} />
+            {isChecking ? 'Checking…' : 'Check now'}
+          </button>
         </div>
       </div>
 
@@ -142,8 +188,8 @@ export function WebsiteDetail() {
           <div className="grid grid-cols-3 gap-4">
             {[
               { label: 'Uptime (30 days)', value: `${website.uptime}%` },
-              { label: 'Avg response time', value: website.response_ms > 0 ? `${website.response_ms}ms` : 'N/A' },
-              { label: 'Last checked', value: website.last_checked_at ? new Date(website.last_checked_at).toLocaleString() : 'Never' },
+              { label: 'Avg response time', value: avgResponse > 0 ? `${avgResponse}ms` : website.response_ms > 0 ? `${website.response_ms}ms` : 'N/A' },
+              { label: 'Last checked', value: website.last_checked_at ? new Date(website.last_checked_at).toLocaleString() : 'Never — click Check now' },
             ].map(s => (
               <div key={s.label} className="bg-white rounded-xl border border-gray-200 p-5">
                 <p className="text-xs text-gray-500 mb-1">{s.label}</p>
@@ -152,16 +198,49 @@ export function WebsiteDetail() {
             ))}
           </div>
           <div className="bg-white rounded-xl border border-gray-200 p-5">
-            <h3 className="font-semibold mb-4 text-sm">Response time — last 14 days</h3>
-            <ResponsiveContainer width="100%" height={160}>
-              <LineChart data={uptimeData}>
-                <XAxis dataKey="day" tick={{ fontSize: 10 }} axisLine={false} tickLine={false} interval={3} />
-                <YAxis tick={{ fontSize: 10 }} axisLine={false} tickLine={false} />
-                <Tooltip contentStyle={{ fontSize: 12, borderRadius: 8, border: '1px solid #E5E7EB' }} />
-                <Line type="monotone" dataKey="responseTime" stroke="#22C55E" strokeWidth={2} dot={false} />
-              </LineChart>
-            </ResponsiveContainer>
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="font-semibold text-sm">Response time — last 24 hours</h3>
+              {checks.length === 0 && (
+                <span className="text-xs text-gray-400">No data yet — click "Check now" to run the first check</span>
+              )}
+            </div>
+            {checks.length > 0 ? (
+              <ResponsiveContainer width="100%" height={160}>
+                <LineChart data={chartData}>
+                  <XAxis dataKey="time" tick={{ fontSize: 10 }} axisLine={false} tickLine={false}
+                    interval={Math.floor(chartData.length / 6)} />
+                  <YAxis tick={{ fontSize: 10 }} axisLine={false} tickLine={false} unit="ms" />
+                  <Tooltip
+                    contentStyle={{ fontSize: 12, borderRadius: 8, border: '1px solid #E5E7EB' }}
+                    formatter={(value) => [`${value}ms`, 'Response time']}
+                  />
+                  <ReferenceLine y={2000} stroke="#F59E0B" strokeDasharray="4 2" label={{ value: 'Slow', fontSize: 10, fill: '#F59E0B' }} />
+                  <Line type="monotone" dataKey="responseTime" stroke="#22C55E" strokeWidth={2} dot={false} connectNulls={false} />
+                </LineChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="h-40 flex items-center justify-center bg-gray-50 rounded-lg">
+                <p className="text-sm text-gray-400">No checks yet</p>
+              </div>
+            )}
           </div>
+
+          {checks.length > 0 && (
+            <div className="bg-white rounded-xl border border-gray-200 p-5">
+              <h3 className="font-semibold text-sm mb-3">Recent checks</h3>
+              <div className="space-y-1.5">
+                {checks.slice(-20).reverse().map((c, i) => (
+                  <div key={i} className="flex items-center gap-3 text-xs">
+                    <span className={`w-2 h-2 rounded-full flex-shrink-0 ${c.is_up ? 'bg-green-400' : 'bg-red-400'}`} />
+                    <span className="text-gray-500 w-20 flex-shrink-0">{new Date(c.checked_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                    <span className={c.is_up ? 'text-green-600 font-medium' : 'text-red-600 font-medium'}>
+                      {c.is_up ? `${c.response_ms}ms` : 'DOWN'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
