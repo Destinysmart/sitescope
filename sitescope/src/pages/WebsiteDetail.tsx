@@ -36,44 +36,57 @@ export function WebsiteDetail() {
   const handleAudit = async () => {
     if (!website || !user) return;
     setIsAuditing(true);
-    await new Promise(r => setTimeout(r, 2500));
 
-    const base = 50 + Math.floor(Math.random() * 40);
-    const auditData = {
-      website_id: website.id,
-      user_id: user.id,
-      overall_score: base,
-      technical_seo: Math.min(100, base - 5 + Math.floor(Math.random() * 15)),
-      onpage_seo: Math.min(100, base - 3 + Math.floor(Math.random() * 15)),
-      performance: Math.min(100, base + Math.floor(Math.random() * 20)),
-      accessibility: Math.min(100, base + 5 + Math.floor(Math.random() * 15)),
-      security: Math.min(100, base + 10 + Math.floor(Math.random() * 10)),
-      issues: [
-        { severity: 'medium', title: 'Missing meta descriptions', description: 'Several pages lack meta descriptions.', affected_url: website.url, fix: 'Add a unique meta description to each page.' },
-        { severity: 'low', title: 'Images missing alt text', description: 'Some images have no alt attribute.', affected_url: website.url + '/gallery', fix: 'Add descriptive alt text to all images.' },
-        { severity: 'low', title: 'No sitemap detected', description: 'No XML sitemap was found at /sitemap.xml.', affected_url: website.url + '/sitemap.xml', fix: 'Generate and submit an XML sitemap to Google Search Console.' },
-      ],
-    };
-
-    const { data: newAudit } = await supabase.from('audits').insert(auditData).select().single();
-    if (newAudit) {
-      setAudits(prev => [newAudit, ...prev]);
-      await supabase.from('websites').update({
-        last_audit_score: base,
-        last_checked_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      }).eq('id', website.id);
-      await supabase.from('alerts').insert({
-        user_id: user.id,
-        website_id: website.id,
-        website_name: website.name,
-        type: 'audit_complete',
-        message: `Audit complete — score ${base}/100, 3 issues found`,
+    try {
+      const res = await fetch('/api/audit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: website.url }),
       });
-      setWebsite(prev => prev ? { ...prev, last_audit_score: base } : prev);
+
+      if (!res.ok) throw new Error(`Audit API returned ${res.status}`);
+      const scores = await res.json() as {
+        overall_score: number; technical_seo: number; onpage_seo: number;
+        performance: number; accessibility: number; security: number;
+        issues: { severity: 'critical'|'medium'|'low'; title: string; description: string; affected_url: string; fix: string }[];
+      };
+
+      const auditData = {
+        website_id: website.id,
+        user_id: user.id,
+        overall_score: scores.overall_score,
+        technical_seo: scores.technical_seo,
+        onpage_seo: scores.onpage_seo,
+        performance: scores.performance,
+        accessibility: scores.accessibility,
+        security: scores.security,
+        issues: scores.issues,
+      };
+
+      const { data: newAudit } = await supabase.from('audits').insert(auditData).select().single();
+      if (newAudit) {
+        setAudits(prev => [newAudit, ...prev]);
+        await supabase.from('websites').update({
+          last_audit_score: scores.overall_score,
+          last_checked_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        }).eq('id', website.id);
+        await supabase.from('alerts').insert({
+          user_id: user.id,
+          website_id: website.id,
+          website_name: website.name,
+          type: 'audit_complete',
+          message: `Audit complete — score ${scores.overall_score}/100, ${scores.issues.length} issues found`,
+        });
+        setWebsite(prev => prev ? { ...prev, last_audit_score: scores.overall_score } : prev);
+      }
+      setTab('audits');
+    } catch (err) {
+      console.error('Audit failed:', err);
+      alert('Audit failed. Please try again.');
+    } finally {
+      setIsAuditing(false);
     }
-    setIsAuditing(false);
-    setTab('audits');
   };
 
   const handleDelete = async () => {
