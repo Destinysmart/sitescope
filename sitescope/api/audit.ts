@@ -26,9 +26,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // Run PSI + page fetch in parallel
     const psiUrl = `${PSI_BASE}?url=${encodeURIComponent(url)}&strategy=mobile&category=performance&category=accessibility&category=best-practices&category=seo${apiKey ? `&key=${apiKey}` : ''}`;
 
-    const [psiRes, pageRes] = await Promise.allSettled([
+    const baseUrl = new URL(url).origin;
+    const sitemapUrl = `${baseUrl}/sitemap.xml`;
+
+    const [psiRes, pageRes, sitemapRes] = await Promise.allSettled([
       fetch(psiUrl, { signal: AbortSignal.timeout(28000) }),
       fetchWithRetry(url, 2),
+      fetch(sitemapUrl, { method: 'HEAD', signal: AbortSignal.timeout(8000) }),
     ]);
 
     // --- PSI data ---
@@ -57,6 +61,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       pageFetched = true;
     }
 
+    const hasSitemap = sitemapRes.status === 'fulfilled' &&
+      sitemapRes.value.ok &&
+      sitemapRes.value.status < 400;
+
     // --- Score each dimension ---
     // Security: only score if we could actually fetch headers; otherwise use PSI best-practices as proxy
     const securityResult = pageFetched
@@ -65,7 +73,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     // On-page SEO: only score if we got HTML; otherwise use PSI SEO score as proxy
     const onPageResult = pageFetched
-      ? analyzeOnPageSeo(pageHtml, url)
+      ? analyzeOnPageSeo(pageHtml, url, hasSitemap)
       : { score: seoLh ?? 50, issues: [] as AuditIssue[], note: 'estimated from PageSpeed SEO (page fetch unavailable)' };
 
     const security    = securityResult.score;
@@ -169,7 +177,7 @@ function checkSecurityHeaders(headers: Record<string, string>, url: string): { s
   return { score: Math.max(0, score), issues };
 }
 
-function analyzeOnPageSeo(html: string, url: string): { score: number; issues: AuditIssue[] } {
+function analyzeOnPageSeo(html: string, url: string, hasSitemap = false): { score: number; issues: AuditIssue[] } {
   const issues: AuditIssue[] = [];
   let score = 100;
   if (!html) return { score: 50, issues: [] };
@@ -232,9 +240,10 @@ function analyzeOnPageSeo(html: string, url: string): { score: number; issues: A
     issues.push({ severity: 'medium', title: `${withoutAlt.length} Image(s) Missing Alt Text`, description: `${withoutAlt.length} image(s) have empty or missing alt attributes, hurting accessibility and image SEO.`, affected_url: url, fix: 'Add descriptive alt text to all images.' });
   }
 
-  if (!/sitemap/i.test(html)) {
+  if (!hasSitemap) {
     score -= 5;
-    issues.push({ severity: 'low', title: 'No Sitemap Reference Found', description: 'No sitemap link detected on the page.', affected_url: `${url}/sitemap.xml`, fix: 'Create an XML sitemap and submit it to Google Search Console.' });
+    const baseUrl = (() => { try { return new URL(url).origin; } catch { return url; } })();
+    issues.push({ severity: 'low', title: 'No Sitemap Found', description: `No XML sitemap found at ${baseUrl}/sitemap.xml (returned 404 or unreachable).`, affected_url: `${baseUrl}/sitemap.xml`, fix: 'Create an XML sitemap and submit it to Google Search Console.' });
   }
 
   return { score: Math.max(0, score), issues };
